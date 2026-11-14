@@ -123,8 +123,8 @@ class TestReadJournalMode:
         assert "not a database" in error
 
 
-    @pytest.mark.skipif(os.name == "nt", reason="chmod is a no-op on Windows")
-    @pytest.mark.skipif(os.geteuid() == 0, reason="root ignores file permissions")
+    @pytest.mark.platforms("posix")  # chmod is a no-op on Windows
+    @pytest.mark.skipif(hasattr(os, "geteuid") and os.geteuid() == 0, reason="root ignores file permissions")
     def test_read_only_directory_is_still_readable(self, tmp_path):
         db = tmp_path / "state.db"
         _make_db(db, journal_mode="WAL")
@@ -243,12 +243,13 @@ class TestLiveConnectionSafety:
 
 
 class TestUnreadableReason:
+    @pytest.mark.platforms("linux")
     def test_missing_file_keeps_the_os_error_text(self, tmp_path):
         reason = doctor_platform._unreadable_reason(tmp_path / "gone.db")
 
         assert "No such file or directory" in reason
 
-    @pytest.mark.skipif(os.name == "nt", reason="chmod is a no-op on Windows")
+    @pytest.mark.platforms("posix")  # chmod is a no-op on Windows
     @pytest.mark.skipif(
         # os.geteuid is POSIX-only, and a skipif condition is evaluated at
         # collection time — calling it unguarded would raise AttributeError
@@ -298,6 +299,19 @@ class TestReportDatabaseJournalModes:
         assert "state.db is in WAL mode on a cross-VM filesystem" in out
         assert "hermes sessions set-journal-mode delete" in out
 
+    def test_wal_db_on_network_fs_is_flagged_with_concurrent_writer_remedy(self, tmp_path, capsys, monkeypatch):
+        # #110848 remainder: network filesystems never refuse WAL for fresh databases (single-writer NFS homes are
+        # legitimate), so doctor is the surface that must flag an existing WAL file there, with the offline remedy.
+        _make_db(tmp_path / "state.db", journal_mode="WAL")
+        monkeypatch.setattr("hermes_state_wal._path_on_cross_vm_fs", lambda p: False)
+        monkeypatch.setattr("hermes_state_wal._path_on_network_fs", lambda p: True)
+
+        doctor_platform._report_database_journal_modes(tmp_path, (3, 51, 3))
+
+        out = capsys.readouterr().out
+        assert "state.db is in WAL mode on a network filesystem" in out
+        assert "hermes sessions set-journal-mode delete" in out
+
     def test_vulnerable_runtime_wal_db_is_exposed(self, tmp_path, capsys):
         _make_db(tmp_path / "state.db", journal_mode="WAL")
 
@@ -341,7 +355,8 @@ class TestReportDatabaseJournalModes:
         assert "state.db is in WAL mode" in out
         assert "projects.db: rollback journal mode" in out
         assert "kanban.db: rollback journal mode" in out
-        assert "kanban/boards/myboard/kanban.db is in WAL mode" in out
+        board_rel = os.path.join("kanban", "boards", "myboard", "kanban.db")
+        assert f"{board_rel} is in WAL mode" in out
 
     def test_missing_databases_are_skipped(self, tmp_path, capsys):
         doctor_platform._report_database_journal_modes(tmp_path, VULNERABLE)
@@ -364,8 +379,8 @@ class TestReportDatabaseJournalModes:
         out = capsys.readouterr().out
         assert "state.db: rollback journal mode" in out
 
-    @pytest.mark.skipif(os.name == "nt", reason="chmod is a no-op on Windows")
-    @pytest.mark.skipif(os.geteuid() == 0, reason="root ignores file permissions")
+    @pytest.mark.platforms("posix")  # chmod is a no-op on Windows
+    @pytest.mark.skipif(hasattr(os, "geteuid") and os.geteuid() == 0, reason="root ignores file permissions")
     def test_unreadable_database_does_not_crash(self, tmp_path, capsys):
         db = tmp_path / "state.db"
         _make_db(db)

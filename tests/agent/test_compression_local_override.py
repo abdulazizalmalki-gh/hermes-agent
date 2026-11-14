@@ -29,7 +29,7 @@ def _resolve(monkeypatch, compression_cfg, main_runtime):
 
 def test_local_main_model_uses_override_route(monkeypatch):
     cfg = {"provider": "", "model": "", "local_override": _OVERRIDE}
-    provider, model, base_url, _key, _mode = _resolve(
+    provider, model, _base_url, _key, _mode = _resolve(
         monkeypatch, cfg, {"provider": "custom", "base_url": "http://192.168.8.179:18080/v1"}
     )
     assert provider == "openrouter"

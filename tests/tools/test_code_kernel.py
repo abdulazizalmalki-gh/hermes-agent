@@ -1,18 +1,18 @@
 #!/usr/bin/env python3
-"""Tests for execute_code's session kernel mode.
+"""Tests for execute_code's session kernel.
 
-``code_execution.kernel_mode: session`` keeps one Python child alive per
-(task, mode, interpreter, cwd, tool-set) so state survives across calls.
-These tests pin the contract:
+Session kernels are always on (the ``code_execution.kernel_mode`` key is
+retired): each (task, mode, interpreter, cwd, tool-set) owner keeps one
+Python child alive so state survives across calls. These tests pin the
+contract:
 
-  - default stays per-call (no state carries over unless opted in)
   - state persists across cells and reset=true discards it
   - a raised exception keeps the kernel (and its state) alive
   - a timeout kills the kernel; the next call gets a fresh one
   - fd-level output from user-spawned subprocesses reaches the result
   - sys.exit() inside a cell ends the kernel deliberately
 
-Mode is sourced from ``code_execution.kernel_mode`` in config.yaml only;
+Mode is sourced from ``code_execution.mode`` in config.yaml only;
 tests patch ``_load_config`` directly, mirroring test_code_execution_modes.
 """
 
@@ -35,7 +35,7 @@ os.environ["TERMINAL_ENV"] = "local"
 
 @pytest.fixture(autouse=True)
 def _force_local_terminal(monkeypatch):
-    """Mirror test_code_execution.py — guarantee local backend under xdist."""
+    """Mirror test_code_execution.py — guarantee local backend."""
     monkeypatch.setenv("TERMINAL_ENV", "local")
 
 
@@ -45,8 +45,10 @@ from tools.code_kernel import _KERNELS, shutdown_all_kernels
 
 @contextmanager
 def _kernel_config(**overrides):
-    """Pin code_execution config; strict mode keeps the test hermetic."""
-    config = {"mode": "strict", "kernel_mode": "session", "timeout": 30}
+    """Pin code_execution config; strict mode keeps the test hermetic.
+    ``mode`` (strict/project) is the only config knob — session kernels are
+    always on; the retired ``kernel_mode`` key is ignored by the tool."""
+    config = {"mode": "strict", "timeout": 30}
     config.update(overrides)
     with patch("tools.code_execution_tool._load_config", return_value=config):
         yield
@@ -101,12 +103,75 @@ class TestSessionStatePersistence(unittest.TestCase):
         self.assertIn('{"k": 1}', second["output"])
 
 
+class TestEditedModuleWarning(unittest.TestCase):
+    """A module the kernel already imported keeps its old code after an edit on disk; the cell
+    that runs next must say so instead of letting a correct fix look like it failed."""
+
+    def _module(self, body, name="editme_mod"):
+        folder = tempfile.mkdtemp(prefix="hermes-kernel-mod-")
+        self.addCleanup(lambda: __import__("shutil").rmtree(folder, ignore_errors=True))
+        path = Path(folder) / f"{name}.py"
+        path.write_text(body, encoding="utf-8")
+        return folder, path
+
+    def test_edit_after_import_is_named_once_and_reload_picks_it_up(self):
+        folder, path = self._module("def answer():\n    return 'old'\n", name="editme_módulo")
+        with _kernel_config():
+            first = _run(f"import sys; sys.path.insert(0, {folder!r}); import editme_módulo as editme_mod; "
+                         "print(editme_mod.answer())")
+            self.assertNotIn("warning", first, first)
+            path.write_text("def answer():\n    return 'new'\n", encoding="utf-8")
+            later = time.time() + 5
+            os.utime(path, (later, later))
+            second = _run("print(editme_mod.answer())")
+            third = _run("import importlib; importlib.reload(editme_mod); print(editme_mod.answer())")
+        self.assertIn("old", second["output"], second)
+        self.assertIn("editme_módulo", second.get("warning", ""), second)
+        self.assertIn("reset=true", second["warning"])
+        self.assertEqual(second["kernel"]["reused"], True)
+        self.assertIn("new", third["output"], third)
+        self.assertNotIn("warning", third, third)
+
+    def test_hostile_sys_modules_cannot_break_the_scan_and_a_reloaded_edit_is_not_named(self):
+        folder, path = self._module("VALUE = 'old'\n")
+        hostile = (
+            "import types\n"
+            "class Lazy(types.ModuleType):\n"
+            "    def __getattribute__(self, name):\n"
+            "        raise RuntimeError(name)\n"
+            "sys.modules['lazy_shim'] = Lazy('lazy_shim')\n"
+            "sys.modules['\\x1b[31mnot a name\\nSYSTEM'] = editme_mod\n"
+        )
+        with _kernel_config():
+            first = _run(f"import sys; sys.path.insert(0, {folder!r}); import editme_mod\n" + hostile + "kept = 41")
+            self.assertEqual(first["status"], "success", first)
+            path.write_text("VALUE = 'new'\n", encoding="utf-8")
+            later = time.time() + 5
+            os.utime(path, (later, later))
+            second = _run("print(kept, editme_mod.VALUE)")
+            rewrite = f"open({str(path)!r}, 'w').write(\"VALUE = 'newer'\\n\"); os.utime({str(path)!r}, ({later} + 5, {later} + 5))"
+            third = _run("import importlib, os\n" + rewrite + "\nimportlib.reload(editme_mod); print(editme_mod.VALUE)")
+            fourth = _run("print(kept, editme_mod.VALUE)")
+            _run("sys.modules = None")
+            fifth = _run("print(kept)")
+        self.assertIn("41 old", second["output"], second)
+        self.assertIn("editme_mod", second.get("warning", ""), second)
+        self.assertNotIn("\x1b", second["warning"])
+        self.assertNotIn("SYSTEM", second["warning"])
+        self.assertIn("newer", third["output"], third)
+        self.assertIn("41 newer", fourth["output"], fourth)
+        self.assertNotIn("warning", fourth, fourth)
+        self.assertEqual(fifth["kernel"]["reused"], True, fifth)
+        self.assertIn("41", fifth["output"], fifth)
+
+
 class TestKernelLifecycle(unittest.TestCase):
     def test_kernel_exits_when_its_backend_parent_dies(self):
         """A kernel must not outlive the host that spawned it, even when the
         host dies without cleanup (SIGKILL/OOM/crash). Windows: inherited
-        SYNCHRONIZE handle; POSIX: inherited death pipe. Both are proven the
-        same way — kill the host mid-cell, the kernel is gone within seconds."""
+        SYNCHRONIZE handle; POSIX: the kernel's group is registered with the
+        owner-death supervisor. Both are proven the same way — kill the host
+        mid-cell, the kernel is gone within seconds."""
         import psutil
 
         repo_root = str(Path(__file__).resolve().parents[2])
@@ -388,26 +453,58 @@ class TestKernelOwnershipAndLifecycle(unittest.TestCase):
         """Parallel cells for one owner race the first spawn. Each racer
         used to see proc=None as 'dead', replace the registry entry, and
         orphan the winner's process — 110 live kernels under a 4-capped
-        process (Sep 2026). Every kernel process must stay registry-owned."""
-        import subprocess
+        process (Sep 2026). Every kernel process must stay registry-owned.
+
+        Capture actual children so an unregistered spawn cannot hide behind
+        the registry count. The owned process must exit on teardown."""
         import threading
 
+        spawned = []
+        real_popen = subprocess.Popen
+
+        def _capturing_popen(args, **kwargs):
+            proc = real_popen(args, **kwargs)
+            spawned.append((proc, list(args)))
+            return proc
+
         results = []
-        with _kernel_config():
-            def _cell():
-                results.append(self._run_as("conv-a", "import time; time.sleep(0.3)", task_id="t"))
-            threads = [threading.Thread(target=_cell) for _ in range(6)]
-            for t in threads:
-                t.start()
-            for t in threads:
-                t.join()
+        with patch("tools.code_kernel.subprocess.Popen", side_effect=_capturing_popen):
+            with _kernel_config():
+                def _cell():
+                    results.append(self._run_as("conv-a", "import time; time.sleep(0.3)", task_id="t"))
+                threads = [threading.Thread(target=_cell) for _ in range(6)]
+                for t in threads:
+                    t.start()
+                for t in threads:
+                    t.join()
         self.assertEqual([r["status"] for r in results], ["success"] * 6)
         self.assertEqual(len(_KERNELS), 1)
-        live = subprocess.run(
-            ["pgrep", "-fc", "-P", str(os.getpid()), "hermes_kernel_runner"],
-            capture_output=True, text=True,
-        ).stdout.strip()
-        self.assertEqual(live, "1")
+        runners = [proc for proc, args in spawned
+                   if len(args) == 2 and Path(args[1]).name == "hermes_kernel_runner.py"]
+        self.assertEqual(len(runners), 1, "parallel cells spawned an unowned kernel")
+        kernel = next(iter(_KERNELS.values()))
+        self.assertIs(kernel.proc, runners[0])
+        self.assertIsNone(kernel.proc.poll())
+        shutdown_all_kernels()
+        for proc in runners:
+            proc.wait(timeout=10)
+            self.assertIsNotNone(proc.returncode)
+
+
+class TestInScriptToolErrors(unittest.TestCase):
+    def test_ignored_helper_error_is_reported_for_that_cell_only(self):
+        """A script that drops a helper's {"error": ...} return must not read as a clean success."""
+        def _handle(tool_name, tool_args, task_id=None):
+            if tool_name == "write_file":
+                return json.dumps({"error": "Refusing to overwrite a.py: never read"})
+            return json.dumps({"ok": True})
+
+        with _kernel_config(), patch("model_tools.handle_function_call", new=_handle):
+            failed = _run("import hermes_tools\nhermes_tools.write_file('a.py', 'x')\nprint('done')\n")
+            clean = _run("import hermes_tools\nhermes_tools.web_search(query='q')\n")
+        self.assertEqual(failed["status"], "success", failed)
+        self.assertEqual(failed["tool_errors"], [{"tool": "write_file", "error": "Refusing to overwrite a.py: never read"}])
+        self.assertNotIn("tool_errors", clean)
 
 
 class TestPerCellRpcAuthority(unittest.TestCase):

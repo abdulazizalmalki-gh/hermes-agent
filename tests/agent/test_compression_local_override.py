@@ -94,15 +94,34 @@ def test_runtime_without_base_url_does_not_match(monkeypatch):
     assert provider == "auto"
 
 
-def test_client_getters_thread_main_runtime(monkeypatch):
+def test_client_getters_use_live_turn_runtime(monkeypatch):
+    """The getter path reads the runtime published for the live turn (contextvar),
+    so no call-site kwarg is needed and mocked resolvers keep their upstream shape."""
+    cfg = {"provider": "", "model": "", "local_override": _OVERRIDE}
+    _patch_task_config(monkeypatch, cfg)
     seen = {}
 
-    def _fake_resolve(task=None, provider=None, model=None, base_url=None, api_key=None, *, main_runtime=None):
-        seen["main_runtime"] = main_runtime
-        return "auto", None, None, None, None
+    def _fake_resolve_client(provider, model=None, **kwargs):
+        seen["provider"] = provider
+        seen["model"] = model
+        return None, None
 
-    monkeypatch.setattr(aux, "_resolve_task_provider_model", _fake_resolve)
-    monkeypatch.setattr(aux, "resolve_provider_client", lambda *a, **k: (None, None))
+    monkeypatch.setattr(aux, "resolve_provider_client", _fake_resolve_client)
     runtime = {"provider": "custom", "base_url": "http://myllm:18080", "model": "Huihui"}
-    aux.get_text_auxiliary_client("compression", main_runtime=runtime)
-    assert seen["main_runtime"] is runtime
+    with aux.scoped_runtime_main(runtime):
+        aux.get_text_auxiliary_client("compression")
+    assert seen["provider"] == "openrouter"
+    assert seen["model"] == "@preset/local-compression"
+    # Outside the scope the plain route returns: no stale leak.
+    seen.clear()
+    aux.get_text_auxiliary_client("compression")
+    assert seen["provider"] == "auto"
+
+
+def test_resolver_without_runtime_uses_turn_context(monkeypatch):
+    cfg = {"provider": "", "model": "", "local_override": _OVERRIDE}
+    _patch_task_config(monkeypatch, cfg)
+    with aux.scoped_runtime_main({"provider": "custom", "base_url": "http://myllm:18080/"}):
+        provider, model, *_rest = aux._resolve_task_provider_model("compression")
+    assert provider == "openrouter"
+    assert model == "@preset/local-compression"
